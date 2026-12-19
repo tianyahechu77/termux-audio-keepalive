@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Mock of Termux:API's termux-media-player, for the test suite.
+#
+# It reproduces the behaviour that bites everybody in real life:
+# `Status: Playing` never goes back to stopped when the track ends, and
+# `Current Position` parks at the track length. Only the position reveals
+# that playback finished.
+
+S="${MOCK_STATE_DIR:-${TMPDIR:-/tmp}/kp-mock}"
+mkdir -p "$S" 2>/dev/null
+
+track="${MOCK_TRACK_SECS:-8}"
+
+case "${1:-info}" in
+  play)
+    [ -f "${2:-}" ] || { echo "Unable to play file: ${2:-}" >&2; exit 1; }
+    date +%s >"$S/start"
+    echo "$2" >"$S/file"
+    echo playing >"$S/status"
+    ;;
+  info)
+    if [ ! -f "$S/start" ]; then
+      echo "No track currently!"
+      exit 0
+    fi
+    st="$(cat "$S/status" 2>/dev/null || echo playing)"
+    now="$(date +%s)"
+    start="$(cat "$S/start")"
+    pos=$((now - start))
+    [ "$pos" -gt "$track" ] && pos="$track"
+    printf 'Status: %s\nCurrent Position: %02d:%02d\nDuration: %02d:%02d\n' \
+      "$st" $((pos / 60)) $((pos % 60)) $((track / 60)) $((track % 60))
+    ;;
+  stop|pause)
+    rm -f "$S/start"
+    echo "${1}ped" >"$S/status"
+    ;;
+  *)
+    echo "mock termux-media-player: unsupported $*" >&2
+    exit 1
+    ;;
+esac

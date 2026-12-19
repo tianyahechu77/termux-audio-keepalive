@@ -1,0 +1,14 @@
+# generated at install time, never committed
+*.wav
+keepalive_silence.*
+.keepalive.log
+.keepalive.pid
+
+# test scratch
+/tmp*
+.DS_Store
+Thumbs.db
+
+# repo tooling scratch
+.remote_commit
+.payload.json

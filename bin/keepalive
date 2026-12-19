@@ -1,0 +1,421 @@
+#!/usr/bin/env bash
+# termux-audio-keepalive — hold an audio stream so Android's cgroup freezer
+# stops freezing your Termux processes. No root required.
+#
+# MIT License — see LICENSE.
+#
+# Why audio: on ROMs like HyperOS/MIUI, "background app" means oom adj > 900,
+# and every process in that state gets frozen by the cgroup freezer. Being in
+# the foreground service state, whitelisted for Doze, holding a wake lock, or
+# an exempt standby bucket all make no difference. An *active* audio playback
+# does: the process keeps a real AudioTrack and is exempt from the freeze.
+# Pausing is not enough (see docs/EVIDENCE.md) — the file itself is silent.
+
+set -uo pipefail
+
+VERSION="1.0.0"
+SELF="$(cd "$(dirname "$0")" >/dev/null 2>&1 && pwd)/$(basename "$0")"
+
+CFG_DIR="${KEEPALIVE_HOME:-$HOME/.termux}"
+AUDIO="${KEEPALIVE_AUDIO:-$CFG_DIR/keepalive_silence.wav}"
+PIDFILE="${KEEPALIVE_PIDFILE:-$HOME/.keepalive.pid}"
+LOGFILE="${KEEPALIVE_LOG:-$HOME/.keepalive.log}"
+STATE_URL="${KEEPALIVE_STATE_URL:-}"
+NEED_CMD="${KEEPALIVE_NEED:-}"
+IDLE_DEFAULT="${KEEPALIVE_IDLE:-180}"
+POLL="${KEEPALIVE_POLL:-2}"
+SILENCE_SECS="${KEEPALIVE_SILENCE_SECS:-120}"
+
+# ---------------------------------------------------------------- helpers ---
+
+log() { printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$LOGFILE"; }
+say() { printf '%s\n' "$*"; }
+die() { printf 'keepalive: %s\n' "$*" >&2; return 1; }
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+player() {
+  # All player calls go through here so tests can swap the binary.
+  "${KEEPALIVE_PLAYER:-termux-media-player}" "$@"
+}
+
+is_running() {
+  local p
+  p="$(cat "$PIDFILE" 2>/dev/null)" || return 1
+  [ -n "${p:-}" ] || return 1
+  kill -0 "$p" 2>/dev/null
+}
+
+current_pid() { cat "$PIDFILE" 2>/dev/null; }
+
+hms_to_secs() {
+  # "01:02:03" | "02:03" | "03" -> seconds; empty/garbage -> empty
+  local t="${1// /}" s=0 f
+  [ -n "$t" ] || return 1
+  case "$t" in *[!0-9:]*|'') return 1 ;; esac
+  local IFS=':'
+  # shellcheck disable=SC2206
+  local parts=($t)
+  unset IFS
+  for f in "${parts[@]}"; do
+    [ -n "$f" ] || return 1
+    s=$((s * 60 + 10#$f))
+  done
+  printf '%s' "$s"
+}
+
+parse_duration() {
+  # 30m | 45s | 2h | 90 (=minutes) | '' -> "" meaning unlimited
+  local raw="${1// /}" deadline now
+  [ -n "$raw" ] || { printf '%s' ""; return 0; }
+  now="$(date +%s)"
+  case "$raw" in
+    *h) deadline=$((now + ${raw%h} * 3600)) ;;
+    *m) deadline=$((now + ${raw%m} * 60)) ;;
+    *s) deadline=$((now + ${raw%s})) ;;
+    *[!0-9]*) return 1 ;;
+    *)  deadline=$((now + raw * 60)) ;;
+  esac
+  printf '%s' "$deadline"
+}
+
+ensure_audio() {
+  if [ -s "$AUDIO" ]; then return 0; fi
+  gen_audio >/dev/null || { die "静音文件缺失且生成失败: $AUDIO"; return 1; }
+}
+
+_le32() { # decimal -> 4 little-endian bytes
+  local n="$1"
+  printf "\\x$(printf '%02x' $((n & 255)))\\x$(printf '%02x' $(((n >> 8) & 255)))\\x$(printf '%02x' $(((n >> 16) & 255)))\\x$(printf '%02x' $(((n >> 24) & 255)))"
+}
+
+_le16() {
+  local n="$1"
+  printf "\\x$(printf '%02x' $((n & 255)))\\x$(printf '%02x' $(((n >> 8) & 255)))"
+}
+
+gen_audio() {
+  # Pure-shell silent PCM WAV: 8 kHz mono 16-bit, all-zero samples.
+  # Needs no python/sox/ffmpeg — Termux base is enough.
+  local secs="${1:-$SILENCE_SECS}" rate=8000 ch=1 bits=16 data
+  data=$((secs * rate * ch * bits / 8))
+  mkdir -p "$(dirname "$AUDIO")" || return 1
+  {
+    printf 'RIFF'; _le32 $((36 + data)); printf 'WAVE'
+    printf 'fmt '; _le32 16; _le16 1; _le16 "$ch"; _le32 "$rate"
+    _le32 $((rate * ch * bits / 8)); _le16 $((ch * bits / 8)); _le16 "$bits"
+    printf 'data'; _le32 "$data"
+  } >"$AUDIO" || return 1
+  head -c "$data" /dev/zero >>"$AUDIO" || return 1
+  local got
+  got=$(wc -c <"$AUDIO" | tr -d ' ')
+  [ "$got" = "$((44 + data))" ] || { die "生成文件大小异常: $got != $((44 + data))"; return 1; }
+  log "gen-audio ${secs}s -> $AUDIO (${got} bytes)"
+  say "已生成静音文件: $AUDIO (${secs}s, $((${got} / 1024)) KB)"
+}
+
+# ------------------------------------------------------------- the engine ---
+
+position_secs() {
+  local out line
+  out="$(player info 2>/dev/null)" || return 1
+  line="$(printf '%s\n' "$out" | sed -n 's/^[[:space:]]*Current Position[[:space:]]*:[[:space:]]*//p' | head -n 1)"
+  [ -n "$line" ] || return 1
+  hms_to_secs "$line"
+}
+
+_stop_player() {
+  player stop >/dev/null 2>&1
+}
+
+# Replay loop. Two non-obvious rules, both learned the hard way:
+#   1. `Status: Playing` NEVER turns false when the track ends — the tool
+#      keeps reporting Playing with the position parked at the end. Detect
+#      completion by sampling `Current Position` and looking for a stall.
+#   2. The duration deadline must be checked INSIDE the inner poll loop,
+#      otherwise `start 1m` overshoots by a whole track.
+cmd_loop() {
+  local deadline="${1:-0}" prev cur stall
+  echo "$$" >"$PIDFILE"
+  log "_loop start pid=$$ deadline=$deadline audio=$AUDIO"
+  while :; do
+    if [ "$deadline" != "0" ] && [ "$(date +%s)" -ge "$deadline" ]; then
+      log "_loop deadline reached"
+      break
+    fi
+    player play "$AUDIO" >/dev/null 2>&1
+    sleep "$POLL"
+    prev=""
+    stall=0
+    while :; do
+      if [ "$deadline" != "0" ] && [ "$(date +%s)" -ge "$deadline" ]; then
+        _stop_player
+        log "_loop deadline reached (inner)"
+        rm -f "$PIDFILE"
+        return 0
+      fi
+      sleep "$POLL"
+      if ! cur="$(position_secs)"; then
+        # No readable position: either paused/finished/gone. Do not spin.
+        stall=$((stall + 1))
+        [ "$stall" -ge 5 ] && break
+        continue
+      fi
+      stall=0
+      if [ -n "$prev" ] && [ "$cur" = "$prev" ]; then
+        log "track ended (position stalled at $(secs_to_hms "$cur"))"
+        _stop_player
+        break
+      fi
+      prev="$cur"
+    done
+  done
+  _stop_player
+  rm -f "$PIDFILE"
+  log "_loop exit pid=$$"
+}
+
+secs_to_hms() {
+  local s="$1"
+  printf '%02d:%02d:%02d' $((s / 3600)) $(((s % 3600) / 60)) $((s % 60))
+}
+
+need_now() {
+  # does the watched service still want to be kept alive?
+  if [ -n "$NEED_CMD" ]; then
+    sh -c "$NEED_CMD" >/dev/null 2>&1
+    return $?
+  fi
+  [ -n "$STATE_URL" ] || return 0
+  local out
+  if have curl; then
+    out="$(curl -s -m 4 "$STATE_URL" 2>/dev/null)" || return 1
+  elif have wget; then
+    out="$(wget -q -T 4 -O - "$STATE_URL" 2>/dev/null)" || return 1
+  else
+    log "need_now: curl/wget 都没有，无法探测 $STATE_URL"
+    return 1
+  fi
+  case "$out" in
+    *'"playing": true'*|*'"playing":true'*) return 0 ;;
+  esac
+  return 1
+}
+
+cmd_watch() {
+  local idle="${1:-$IDLE_DEFAULT}" last now cur prev="" stall=0
+  echo "$$" >"$PIDFILE"
+  last="$(date +%s)"
+  log "_watch start pid=$$ idle=${idle}s need='${NEED_CMD:-$STATE_URL}'"
+  while :; do
+    if need_now; then
+      last="$(date +%s)"
+      # Same rule as the main loop: a track that stopped advancing is a
+      # finished track, even though `info` keeps reporting a position.
+      if ! cur="$(position_secs)"; then
+        log "need → 起静音轨"
+        player play "$AUDIO" >/dev/null 2>&1
+        prev=""; stall=0
+      elif [ -n "$prev" ] && [ "$cur" = "$prev" ]; then
+        stall=$((stall + 1))
+        if [ "$stall" -ge 1 ]; then
+          log "track ended (position stalled) → 重播"
+          player play "$AUDIO" >/dev/null 2>&1
+          prev=""; stall=0
+        fi
+      else
+        stall=0
+        prev="$cur"
+      fi
+    else
+      now="$(date +%s)"
+      if [ $((now - last)) -ge "$idle" ]; then
+        _stop_player
+        rm -f "$PIDFILE"
+        log "_watch idle ${idle}s → 退出保活"
+        return 0
+      fi
+    fi
+    sleep "$POLL"
+  done
+}
+
+_spawn() {
+  local p
+  if have setsid; then
+    setsid nohup "$SELF" "$@" >>"$LOGFILE" 2>&1 &
+  else
+    nohup "$SELF" "$@" >>"$LOGFILE" 2>&1 &
+  fi
+  p=$!
+  echo "$p" >"$PIDFILE"
+  sleep 1
+  if ! kill -0 "$p" 2>/dev/null; then
+    rm -f "$PIDFILE"
+    die "启动失败，见 $LOGFILE"
+    return 1
+  fi
+  printf '%s' "$p"
+}
+
+# --------------------------------------------------------------- commands ---
+
+cmd_start() {
+  local dur="${1:-}" deadline pid
+  have termux-media-player || [ -n "${KEEPALIVE_PLAYER:-}" ] || {
+    die "缺 termux-media-player：装 Termux:API APK 并 pkg install termux-api"
+    return 1
+  }
+  ensure_audio || return 1
+  deadline="$(parse_duration "$dur")" || { die "时长写法看不懂: $dur（用 30m / 45s / 2h）"; return 1; }
+  if is_running; then
+    say "已在运行 (pid $(current_pid))"
+    return 0
+  fi
+  pid="$(_spawn _loop "${deadline:-0}")" || return 1
+  log "start dur='${dur:-unlimited}' pid=$pid"
+  say "保活已启动 (pid $pid)${dur:+, ${dur} 后自动停}"
+  say "验证：按 Home 切后台，等 2 分钟再试你的端口——只看到前台可用不算成功"
+}
+
+cmd_auto() {
+  local idle="$IDLE_DEFAULT" need="" url="" rest=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --idle) idle="${2:-$IDLE_DEFAULT}"; shift 2 ;;
+      --need) need="${2:-}"; shift 2 ;;
+      --state-url) url="${2:-}"; shift 2 ;;
+      *[!0-9]*) die "auto 参数看不懂: $1"; return 1 ;;
+      *) [ -z "${idle:-}" ] && idle="$1" || url="$1"; shift ;;
+    esac
+  done
+  # Positional compatibility: `auto 180 http://...`
+  [ -z "$url" ] && [ -n "${STATE_URL:-}" ] && url="$STATE_URL"
+  have termux-media-player || [ -n "${KEEPALIVE_PLAYER:-}" ] || { die "缺 termux-media-player"; return 1; }
+  ensure_audio || return 1
+  if is_running; then say "已在运行 (pid $(current_pid))"; return 0; fi
+  if [ -z "$need" ] && [ -z "$url" ]; then
+    die "auto 需要判据：--need 'CMD' 或 --state-url URL（返回体含 \"playing\": true）"
+    return 1
+  fi
+  local pid
+  # The child re-execs this script, so the judge must travel as env —
+  # setting a variable inside _watch would be lost on re-exec.
+  if [ -n "$need" ]; then
+    export KEEPALIVE_NEED="$need"
+    unset KEEPALIVE_STATE_URL
+  else
+    export KEEPALIVE_STATE_URL="$url"
+    unset KEEPALIVE_NEED
+  fi
+  pid="$(_spawn _watch "$idle")" || return 1
+  log "auto idle=${idle}s pid=$pid"
+  say "按需保活已启动 (pid $pid)：业务在跑就保活，闲 ${idle}s 自动退出"
+}
+
+cmd_stop() {
+  local pid
+  pid="$(current_pid)"
+  if [ -n "${pid:-}" ] && kill -0 "$pid" 2>/dev/null; then
+    kill "$pid" 2>/dev/null
+    sleep 1
+    kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null
+  fi
+  rm -f "$PIDFILE"
+  _stop_player
+  log "stop pid=${pid:-none}"
+  say "已停止"
+}
+
+cmd_status() {
+  local pid pos wchan verdict
+  pid="$(current_pid)"
+  if [ -n "${pid:-}" ] && kill -0 "$pid" 2>/dev/null; then
+    say "keepalive : 运行中 (pid $pid)"
+  else
+    say "keepalive : 未运行"
+    pid=""
+  fi
+  pos="$(position_secs)" && say "播放位置  : $(secs_to_hms "$pos")" || say "播放位置  : 无音轨"
+  if [ -n "$pid" ] && [ -r "/proc/$pid/wchan" ]; then
+    wchan="$(cat "/proc/$pid/wchan" 2>/dev/null)"
+    case "$wchan" in
+      *freezer*) verdict="FROZEN" ;;
+      *)         verdict="ALIVE" ;;
+    esac
+    say "冻结状态  : $verdict (wchan=$wchan)"
+  fi
+  say "静音文件  : $AUDIO ($( [ -s "$AUDIO" ] && echo "存在 $(($(wc -c <"$AUDIO" | tr -d ' ') / 1024)) KB" || echo 缺失 ))"
+}
+
+cmd_probe() {
+  local pid="${1:-}" t w frozen=0 total=0 state oom
+  [ -n "$pid" ] || pid="$(current_pid)"
+  [ -n "${pid:-}" ] || { say "用法: keepalive probe <pid>"; return 2; }
+  [ -d "/proc/$pid" ] || { say "pid $pid 不存在"; return 3; }
+  if [ ! -r "/proc/$pid/wchan" ]; then
+    say "UNKNOWN: /proc/$pid/wchan 不可读（跨 uid 需 root 或 run-as）"
+    return 3
+  fi
+  say "pid      : $pid"
+  say "cmd      : $(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | cut -c1-100)"
+  state="$(sed -n 's/^State:[[:space:]]*//p' "/proc/$pid/status" 2>/dev/null)"
+  say "state    : ${state:-?}"
+  for t in /proc/"$pid"/task/*; do
+    [ -d "$t" ] || continue
+    total=$((total + 1))
+    w="$(cat "$t/wchan" 2>/dev/null)"
+    case "$w" in *do_freezer_trap*) frozen=$((frozen + 1)) ;; esac
+  done
+  oom="$(cat "/proc/$pid/oom_score_adj" 2>/dev/null)"
+  say "threads  : $frozen frozen / $total"
+  say "oom_adj  : ${oom:-?}"
+  say "cgroup   : $(tr ' ' '\n' <"/proc/$pid/cgroup" 2>/dev/null | tail -n 1)"
+  if [ "$frozen" -gt 0 ]; then
+    say "verdict  : FROZEN — cgroup freezer 冻住了，保活没生效或已停"
+    return 2
+  fi
+  say "verdict  : ALIVE — 进程正常调度"
+  return 0
+}
+
+usage() {
+  cat <<EOF
+termux-audio-keepalive $VERSION
+
+  keepalive start [DUR]              开始保活；DUR: 30m / 45s / 2h，省略=不限
+  keepalive auto [--idle S] [--need 'CMD'] [--state-url URL]
+                                     按需保活：判据为真才播放，闲 S 秒(默认$IDLE_DEFAULT)退出
+  keepalive stop                     停止保活并释放音频
+  keepalive status                   当前状态（含冻结判据）
+  keepalive probe [PID]              诊断：进程是否被 cgroup freezer 冻住
+  keepalive gen-audio [SECS]         生成静音 WAV（默认${SILENCE_SECS}s）
+  keepalive version | help
+
+环境变量：
+  KEEPALIVE_AUDIO       静音文件路径（默认 \$HOME/.termux/keepalive_silence.wav）
+  KEEPALIVE_IDLE        auto 的空闲阈值秒数
+  KEEPALIVE_POLL        位置轮询间隔（默认 2）
+  KEEPALIVE_LOG         日志路径
+
+判据示例：
+  keepalive auto --need 'ss -ltn | grep -q ":8888 "'
+  keepalive auto --idle 180 --state-url http://127.0.0.1:8080/api/state
+EOF
+}
+
+# ---------------------------------------------------------------- dispatch ---
+
+case "${1:-help}" in
+  _loop)  shift; cmd_loop "$@" ;;
+  _watch) shift; cmd_watch "$@" ;;
+  start)  shift; cmd_start "$@" ;;
+  auto)   shift; cmd_auto "$@" ;;
+  stop)   cmd_stop ;;
+  status) cmd_status ;;
+  probe)  shift; cmd_probe "$@" ;;
+  gen-audio|gen_audio) shift; gen_audio "$@" ;;
+  version|-v|--version) say "termux-audio-keepalive $VERSION" ;;
+  help|-h|--help|"") usage ;;
+  *) die "未知命令: $1"; usage; exit 1 ;;
+esac
