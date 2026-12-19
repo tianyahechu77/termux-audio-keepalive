@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.sh text eol=lf
+bin/keepalive text eol=lf
+tests/mocks/termux-media-player text eol=lf
+*.md text eol=lf
