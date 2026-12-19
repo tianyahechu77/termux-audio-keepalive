@@ -54,7 +54,22 @@ Two pitfalls baked into the implementation, both learned the hard way:
 - **`Status: Playing` never goes false.** When the file ends, `termux-media-player info` still reports `Playing`, with the position parked at the end. Only the position tells the truth.
 - **The time deadline must be checked inside the inner poll loop**, otherwise `keepalive start 1m` overshoots by a whole track length.
 
-`termux-media-player` starts a lightweight media session rather than hijacking audio focus, so it does not interrupt your music or calls. Inter-loop gaps are ~1 poll interval (`KEEPALIVE_POLL`, default 2 s) — far inside the 33 s freeze window measured above, so replay never opens the door.
+`termux-media-player` **does not request audio focus** — `MediaPlayerAPI.java` in `termux-api` never calls `requestAudioFocus`, it just uses a default `MediaPlayer`. So it will not pause your music by itself. It does play on the default `STREAM_MUSIC` at volume 1.0, so it can mix with existing playback, and on Bluetooth it may steer A2DP routing (neither is verified per device). Inter-loop gaps are ~1 poll interval (`KEEPALIVE_POLL`, default 2 s) — far inside the 33 s freeze window measured above, so replay never opens the door.
+
+## Related work
+
+**This technique is not original to this project.** Using a silent audio stream to keep a process out of Android's cached-app freezer is an established keep-alive trick. Public, datable traces:
+
+| Date | Source | Approach |
+|---|---|---|
+| 2026-01-03 | [Taming HyperOS 3: keeping Termux SSH alive on Android 16](https://www.cnblogs.com/zjw-blog/p/19433176) | loops a 65 s silent AMR through `termux-media-player` plus `termux-wake-lock` — closest to this project |
+| 2026-04-12 | [NoSleep-Termux](https://github.com/mrx7014/NoSleep-Termux) | a `sox`-generated `-120dB` sine tone on a loop, no Termux:API |
+| ~2026-05 | [KeepLiveS](https://github.com/gwb1/KeepLiveS) | catalogs "silent audio keep-alive (1 s silent WAV at zero volume)" as a standard strategy of commercial apps, so the trick predates 2026 |
+| 2026-11-17 | [termux-sleepless](https://github.com/nexw/termux-sleepless) | another small take on the same idea |
+
+What this project adds: pure-shell WAV generation (no external binaries), stall-based `Current Position` detection instead of a fixed `sleep`, track-duration and idle deadlines, and 22 assertions behind CI.
+
+On mechanism, the blog above attributes it to *winning audio focus*. That explanation is inaccurate: [`MediaPlayerAPI.java`](https://github.com/termux/termux-api/blob/master/app/src/main/java/com/termux/api/apis/MediaPlayerAPI.java) never calls `requestAudioFocus`, it just uses a default `MediaPlayer`. What most likely matters is having an **active audio playback configuration** (`AudioPlaybackConfiguration`) in the STARTED state, which makes the process user-perceptible to the system — not audio focus. That part is inference; the official docs never say it.
 
 ## Install
 

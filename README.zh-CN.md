@@ -54,7 +54,22 @@ keepalive probe 12345                           # 这个进程现在被冻了吗
 - **`Status: Playing` 永远不会变回 stopped。** 播完后 `termux-media-player info` 依旧报 Playing，位置停在末尾。只有位置能说实话。
 - **时长必须在内层轮询里判断**，否则 `keepalive start 1m` 会多播完整整一首。
 
-它走的是媒体会话而非抢占音频焦点，不会打断你的音乐或通话。两轮播放之间的空隙约等于一个轮询间隔（`KEEPALIVE_POLL`，默认 2 秒），远小于上面实测的 33 秒冻结窗口，所以重播不会把门打开。
+`termux-media-player` **不请求音频焦点**——`termux-api` 的 `MediaPlayerAPI.java` 里没有 `requestAudioFocus`，只有一个默认 `MediaPlayer`，所以它不会主动暂停你正在放的歌。但它走默认的 `STREAM_MUSIC`、音量 1.0，**可能与已有音频混流**，蓝牙下也可能触发 A2DP 路由变化（这两点未做逐机型验证）。两轮播放之间的空隙约等于一个轮询间隔（`KEEPALIVE_POLL`，默认 2 秒），远小于上面实测的 33 秒冻结窗口，所以重播不会把门打开。
+
+## 相关工作 / Prior art
+
+**这个办法不是本项目原创。** 用一条静音音频流让进程躲开 Android 的 cached-app freezer，是保活圈早有的套路。公开可查的线索：
+
+| 时间 | 出处 | 做法 |
+|---|---|---|
+| 2026-01-03 | [驯服 HyperOS 3：Android 16 下 Termux SSH 永不断连](https://www.cnblogs.com/zjw-blog/p/19433176) | `termux-media-player` 循环播 65 秒静音 AMR + `termux-wake-lock`，与本项目路径最接近 |
+| 2026-04-12 | [NoSleep-Termux](https://github.com/mrx7014/NoSleep-Termux) | `sox` 生成 `-120dB` 正弦音循环，不依赖 Termux:API |
+| 2026-05 前后 | [KeepLiveS](https://github.com/gwb1/KeepLiveS) | 把“静音音频保活（1 秒静音 WAV、零音量）”收为商业 App 的标准招数之一，说明这条路早于 2026 |
+| 2026-11-17 | [termux-sleepless](https://github.com/nexw/termux-sleepless) | 同类小仓库 |
+
+本项目相对它们的增量：纯 shell 造 WAV（零外部二进制）、按 `Current Position` 停滞判断而不是固定 `sleep`、时长/空闲双到期、22 条断言 + CI。
+
+关于机制，上面那篇博客把原因写成"抢到音频焦点才免死"，**这个解释不准确**：`termux-api` 的 [`MediaPlayerAPI.java`](https://github.com/termux/termux-api/blob/master/app/src/main/java/com/termux/api/apis/MediaPlayerAPI.java) 里没有 `requestAudioFocus`，只有一个默认 `MediaPlayer`。更可能起作用的是**存在一个处于 STARTED 状态的音频播放配置**（`AudioPlaybackConfiguration`），让系统把进程判为用户可感知，而不是音频焦点。这一点是推断，官方文档没有明文。
 
 ## 安装
 
