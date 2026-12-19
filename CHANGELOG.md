@@ -12,6 +12,7 @@ First public release.
 - `keepalive gen-audio` — writes a silent 8 kHz mono PCM WAV using only shell builtins and `head -c`, so no python/sox/ffmpeg is required on the phone.
 - Position-stall detection: `termux-media-player` never reports a stopped status when a track ends, so completion is detected from `Current Position`.
 - Offline test suite (22 assertions) with a mock player that mimics the "Status stays Playing" behaviour: `bash tests/run_tests.sh` (no device needed).
+- CI: GitHub Actions workflow (`.github/workflows/tests.yml`) runs the offline suite on every push and pull request.
 - Evidence write-up in `docs/EVIDENCE.md`: what fails, what works, and the caveats.
 
 ### Known limitations

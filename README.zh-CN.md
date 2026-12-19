@@ -1,5 +1,7 @@
 # termux-audio-keepalive
 
+
+[![tests](https://github.com/tianyahechu77/termux-audio-keepalive/actions/workflows/tests.yml/badge.svg)](https://github.com/tianyahechu77/termux-audio-keepalive/actions/workflows/tests.yml)
 [English](README.md) | **简体中文**
 
 用一条**静音音频流**让 Termux 在激进省电的安卓 ROM 上不被冻结。不需要 root，不靠前台服务，不靠唤醒锁。

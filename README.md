@@ -1,5 +1,7 @@
 # termux-audio-keepalive
 
+
+[![tests](https://github.com/tianyahechu77/termux-audio-keepalive/actions/workflows/tests.yml/badge.svg)](https://github.com/tianyahechu77/termux-audio-keepalive/actions/workflows/tests.yml)
 **English** | [简体中文](README.zh-CN.md)
 
 Keep Termux alive in the background on aggressive Android ROMs by holding a **silent audio stream**. No root, no foreground-service tricks, no wake-lock hacks.
